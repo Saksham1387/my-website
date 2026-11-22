@@ -1,0 +1,110 @@
+---
+title: "How to Write a Centralised Exchange Backend"
+description: "A detailed guide on writing a CEX backend from scratch."
+date: "2026-11-22"
+tags: ["Backend", "Distributed Systems"]
+published: true
+---
+
+![Architecture of a centralised exchange backend](/article-2.png)
+
+We've all heard of Binance or Backpack, and if you're from India you've probably come across WazirX (it got hacked a while ago). Then there's FTX, which took down more than a few dreams of becoming a millionaire.
+
+Looking at the crazy UI of any CEX trading page, anyone would think writing the entire app must be rocket science. That's true — until you understand what actually goes on behind the flashing numbers that change faster than you can read them.
+
+In this article we're going to build the backend of a centralised exchange from scratch. We'll start by listing the components we need, then dig into each one.
+
+## The components
+
+A centralised exchange backend is really a handful of small services talking to each other:
+
+- **Orderbook** — the in-memory matching engine for every market.
+- **WebSocket service** — pushes live updates to the browser.
+- **API service** — accepts orders and serves queries.
+- **Database service** — persists the history of trades and orders.
+- **Pub/Sub** — lets the orderbook and the API service talk to each other.
+- **DB queue** — buffers events so the database service can batch-insert them.
+
+Before we look at each one, it's worth internalising the single most counter-intuitive idea in this entire system: **the orderbook is never stored in a database.** It lives in memory, inside the matching engine, and nowhere else.
+
+## The orderbook
+
+The orderbook is where the matching of orders (buys and sells) happens. It's a service that holds the in-memory orderbooks for every market the exchange supports.
+
+The orders placed or executed are always written to a queue — never directly to the database. This keeps the hot path fast: matching happens in memory, and persistence happens asynchronously somewhere else.
+
+At its core, an orderbook is just two sorted lists — the bids (buyers) and the asks (sellers).
+
+The matching rule is simple: **if the best bid is greater than or equal to the best ask, a trade happens.** You match the two orders, subtract the filled quantity, and repeat until the top of the book no longer crosses.
+
+In production you wouldn't use arrays with `sort` on every insert — you'd use a balanced tree or a heap so that inserts and removals stay `O(log n)` instead of `O(n log n)`. But the idea is the same.
+
+A few properties worth remembering about the orderbook:
+
+- **It is single-threaded per market.** Matching must be deterministic, so each market is processed by exactly one worker.
+- **It is in memory.** Restarting the service means rebuilding the book from persisted order state.
+- **It emits events, it doesn't write to the DB.** The engine publishes trades and order updates; other services consume them.
+
+## Pub/Sub
+
+The orderbook can't talk to the API service or the WebSocket service directly — they're separate processes, possibly on separate machines. That's what the pub/sub layer is for.
+
+When the matching engine produces an event — a new trade, an order fill, a book update — it publishes it to a channel. Every service that cares about that event subscribes to the channel.
+
+The benefits:
+
+- **Decoupling.** The engine doesn't know or care who consumes its events.
+- **Fan-out.** A single trade event can feed the WebSocket service, the DB queue, and any analytics consumers at once.
+- **Backpressure isolation.** If the database is slow, it doesn't block matching.
+
+In practice you'd reach for something like Redis Pub/Sub, NATS, or Kafka depending on your durability and throughput needs.
+
+## The API service
+
+The API service is the front door. It accepts new orders, cancels orders, and serves read queries like balances, order history, and open orders.
+
+The important design decision: **the API service never matches orders itself.** It validates the request, forwards the order to the matching engine (usually through the pub/sub layer or a dedicated queue), and returns an acknowledgement.
+
+This keeps the API stateless and horizontally scalable. You can run as many API replicas as you want; the orderbook remains the single source of truth for matching.
+
+## The WebSocket service
+
+Trading UIs need updates in real time. Polling the API is too slow and too wasteful, so the WebSocket service subscribes to the pub/sub channels and pushes updates to connected clients.
+
+Each client typically subscribes to a few channels: the orderbook for a market, their own order updates, and their balance changes.
+
+The WebSocket service is also stateless in the sense that it holds no trading state — it just relays events. That makes it easy to scale horizontally behind a load balancer, as long as sticky sessions or a shared subscription layer are handled.
+
+## The database service and the DB queue
+
+Matching is fast and in-memory. Persistence is slow and must not be in the critical path. That's why writes are buffered.
+
+Every event the matching engine emits — trades, fills, cancellations — is pushed onto a **DB queue**. The database service consumes from that queue and performs **batch inserts**, turning thousands of individual writes into a handful of bulk operations.
+
+This gives you three things:
+
+- **Throughput.** Batching is dramatically faster than row-by-row inserts.
+- **Decoupling.** A slow database doesn't slow down matching.
+- **Durability control.** The queue can be persisted so events survive a crash.
+
+The database itself typically stores orders, trades, balances, and user data. The orderbook is *not* stored here — only the events that let you reconstruct it.
+
+## Everything comes together
+
+Here's the full flow for a single order:
+
+1. A user submits an order to the **API service**.
+2. The API service validates it and publishes it to **pub/sub**.
+3. The **matching engine** consumes the order, updates the in-memory **orderbook**, and matches it against the other side.
+4. For every fill, the engine publishes a **trade event**.
+5. The **WebSocket service** pushes the trade and book update to connected clients.
+6. The **DB queue** buffers the trade, and the **database service** batch-inserts it.
+7. The API service returns the order acknowledgement to the user.
+
+Notice that the user-facing latency depends only on steps 1–2 and the return path. Persistence in step 6 happens entirely off the hot path.
+
+## Conclusion
+
+A centralised exchange backend is not magic — it's a matching engine in memory, a set of stateless services around it, and a queue to keep persistence off the hot path.
+
+The complete backend implementation is available in [Rust on GitHub](https://github.com/Saksham1387/Exchange-Rust).
