@@ -13,6 +13,7 @@ import {
   XIcon,
 } from "@/components/Socialicon";
 import { MDXRemote } from "next-mdx-remote/rsc";
+import { format } from "date-fns";
 
 const workExperience = [
   {
@@ -51,9 +52,11 @@ const about = [
   "Built multiple Web3 projects at Mkrypt.",
 ];
 
-function yearOf(date: string) {
+function formatDate(date: string) {
   const parsed = new Date(date);
-  return Number.isNaN(parsed.getTime()) ? "" : String(parsed.getFullYear());
+  return Number.isNaN(parsed.getTime())
+    ? date
+    : format(parsed, "d MMMM yyyy");
 }
 
 function timeOf(date: string) {
@@ -73,14 +76,14 @@ const Index = async () => {
     ...articles.map((article) => ({
       title: article.title,
       href: `/articles/${article.slug}`,
-      meta: `Article · ${yearOf(article.date)}`,
+      meta: formatDate(article.date),
       tags: article.tags,
       date: article.date,
     })),
     ...substackPosts.map((post) => ({
       title: post.title,
       href: post.link,
-      meta: `Post ↗ · ${yearOf(post.pubDate)}`,
+      meta: formatDate(post.pubDate),
       tags: ["writing"],
       external: true,
       date: post.pubDate,
